@@ -1,0 +1,13 @@
+{
+  "name": "diffreview",
+  "owner": {
+    "name": "diffreview"
+  },
+  "plugins": [
+    {
+      "name": "diffreview",
+      "source": "./claude-code",
+      "description": "Review diffs with diffreview and send the comments to Claude"
+    }
+  ]
+}

@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  check:
+    name: Check and build all backend variants
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust
+        id: rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+          echo "version=$(rustc --version | cut -d' ' -f2,3 | tr ' ()' '---')" >> "$GITHUB_OUTPUT"
+          . /etc/os-release
+          echo "distro=$ID-$VERSION_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Cargo downloads
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-downloads-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-downloads-v1-${{ runner.os }}-${{ runner.arch }}-
+
+      # Proc macros and build scripts link against the image's glibc, so compiled
+      # output must not be shared between distro releases.
+      - name: Cache compiled Cargo dependencies
+        uses: actions/cache@v5
+        with:
+          path: |
+            target/debug/.fingerprint
+            target/debug/build
+            target/debug/deps
+            target/release/.fingerprint
+            target/release/build
+            target/release/deps
+          key: cargo-target-shared-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.distro }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-target-shared-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.distro }}-${{ steps.rust.outputs.version }}-
+
+      # One checkout and target directory: Cargo can reuse units whose fingerprints
+      # match and will still compile distinct dependency feature sets separately.
+      # Keep each variant's tests and release build serial in this directory.
+      - name: Format, lint, test, and build all variants
+        run: |
+          failed=0
+          cargo fmt --check || failed=1
+          check_variant() {
+            variant=$1
+            shift
+            printf '\n=== %s ===\n' "$variant"
+            if cargo clippy --locked --all-targets "$@" -- -D warnings &&
+               cargo test --locked "$@" &&
+               cargo build --locked --release "$@"; then
+              printf 'Passed: %s\n' "$variant"
+            else
+              printf 'Failed: %s\n' "$variant" >&2
+              failed=1
+            fi
+          }
+          check_variant rig-default
+          check_variant no-ai --no-default-features
+          check_variant all-features --all-features
+          exit "$failed"

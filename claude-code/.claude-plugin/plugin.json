@@ -1,0 +1,22 @@
+{
+  "name": "diffreview",
+  "version": "0.1.0",
+  "description": "Review diffs with diffreview and send the comments to Claude",
+  "userConfig": {
+    "command": {
+      "type": "string",
+      "title": "diffreview binary",
+      "description": "The diffreview to run: a name on your PATH, or an absolute path.",
+      "required": false,
+      "default": "diffreview"
+    },
+    "delivery": {
+      "type": "string",
+      "title": "When you quit a review",
+      "description": "\"send\" sends your comments to Claude at once. \"draft\" puts them in the prompt box for you to edit first.",
+      "required": false,
+      "default": "send",
+      "options": ["send", "draft"]
+    }
+  }
+}

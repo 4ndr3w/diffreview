@@ -1,0 +1,21 @@
+{
+  "name": "opencode-diffreview",
+  "version": "0.1.0",
+  "description": "Review diffs with diffreview and send the comments to an opencode session",
+  "type": "module",
+  "private": true,
+  "exports": {
+    "./tui": "./tui.ts"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@opencode/plugin": "2.5.1",
+    "@opentui/core": "0.9.13",
+    "@opentui/solid": "0.9.13",
+    "@types/bun": "^1.3.0",
+    "typescript": "^5.8.2"
+  }
+}
