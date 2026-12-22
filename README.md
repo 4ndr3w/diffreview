@@ -166,12 +166,17 @@ claude plugin marketplace add /path/to/diffreview
 claude plugin install diffreview@diffreview
 ```
 
-**opencode** 2.x: add the plugin to `~/.config/opencode/cli.json` and restart
-opencode. In opencode, review steps and the graph use opencode's selected model
+**opencode** 2.x: run the install script from a diffreview checkout. It adds
+the checkout's `opencode/` directory to the `plugins` list in
+`~/.config/opencode/cli.json` (or `$XDG_CONFIG_HOME/opencode/cli.json`),
+preserving any other settings. opencode picks it up without a restart.
+In opencode, review steps and the graph use opencode's selected model
 and credentials.
 
-```json
-{
-  "plugins": ["/path/to/diffreview/opencode"]
-}
+```sh
+/path/to/diffreview/opencode/install.sh
 ```
+
+Pass `--uninstall` to remove it, or `--dry-run` to preview the change.
+The script points at this checkout, so keep it around; move it and re-run
+the script to update the path.
