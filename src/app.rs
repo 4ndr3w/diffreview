@@ -37,14 +37,13 @@ const WHOLE: usize = usize::MAX;
 /// Which pane key presses are directed at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pane {
-    Steps,
     Files,
     Summary,
     Diff,
 }
 
 /// Panes in the order `Tab` cycles through them.
-const PANES: [Pane; 4] = [Pane::Steps, Pane::Files, Pane::Summary, Pane::Diff];
+const PANES: [Pane; 3] = [Pane::Files, Pane::Summary, Pane::Diff];
 
 /// A partially typed two key vim motion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,9 +248,10 @@ pub struct App {
     list_height: usize,
     diff_height: usize,
 
-    /// False while the terminal is too narrow for the steps pane, as
-    /// reported by the renderer; focus then skips it.
-    steps_visible: bool,
+    /// The step picker popup is open. Moving in it selects steps as it
+    /// goes; `steps_origin` is the step to go back to if it is cancelled.
+    steps_open: bool,
+    steps_origin: usize,
 
     help_open: bool,
     message: Option<String>,
@@ -334,7 +334,8 @@ impl App {
             count: None,
             list_height: 0,
             diff_height: 0,
-            steps_visible: true,
+            steps_open: false,
+            steps_origin: 0,
             help_open: false,
             message: None,
             should_quit: false,
@@ -452,6 +453,10 @@ impl App {
         if self.help_open || self.graph_open || self.search.active || self.draft.is_some() {
             return;
         }
+        if self.steps_open {
+            self.handle_steps_mouse(event, panes);
+            return;
+        }
         let delta = match event.kind {
             MouseEventKind::ScrollDown => Some(1),
             MouseEventKind::ScrollUp => Some(-1),
@@ -461,7 +466,6 @@ impl App {
             // The wheel moves whichever pane is under the pointer, by the
             // same motions as j/k: one item in a list, a few lines of text.
             match panes.pane_at(event.column, event.row) {
-                Some(Pane::Steps) => self.move_step(delta),
                 Some(Pane::Files) => self.move_selection(delta),
                 Some(Pane::Summary) => self.scroll_summary(delta * SCROLL_LINES),
                 Some(Pane::Diff) => self.scroll_lines(delta * SCROLL_LINES),
@@ -479,16 +483,6 @@ impl App {
         self.pending = None;
         self.count = None;
         match pane {
-            Pane::Steps => {
-                let content = panes.steps_content();
-                if content.contains((event.column, event.row).into()) {
-                    let index = self.steps_state.offset() + usize::from(event.row - content.y);
-                    if index < self.steps.len() {
-                        self.select_step(index);
-                    }
-                }
-                return;
-            }
             Pane::Files => {
                 let content = panes.files_content();
                 if content.contains((event.column, event.row).into()) {
@@ -519,6 +513,31 @@ impl App {
         // somewhere the keyboard cursor can go, so a click puts it there.
         if index < self.visible.len() && self.visible[index] < diff.lines.len() {
             self.cursor = index;
+        }
+    }
+
+    /// The mouse over the step picker: the wheel moves the selection, a
+    /// click on a step picks it, and a click outside the popup cancels.
+    fn handle_steps_mouse(&mut self, event: MouseEvent, panes: &ui::PaneAreas) {
+        match event.kind {
+            MouseEventKind::ScrollDown => self.move_step(1),
+            MouseEventKind::ScrollUp => self.move_step(-1),
+            MouseEventKind::Down(MouseButton::Left) => {
+                let at = (event.column, event.row).into();
+                if !panes.steps_popup().contains(at) {
+                    self.cancel_steps();
+                    return;
+                }
+                let content = panes.steps_content();
+                if content.contains(at) {
+                    let index = self.steps_state.offset() + usize::from(event.row - content.y);
+                    if index < self.steps.len() {
+                        self.select_step(index);
+                        self.pick_step();
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -596,22 +615,15 @@ impl App {
     /// Panes that are not rendered right now, which focus has to skip.
     fn hidden_panes(&self) -> Vec<Pane> {
         let mut hidden = Vec::new();
-        if !self.steps_visible {
-            hidden.push(Pane::Steps);
-        }
         if !self.summary_visible() {
             hidden.push(Pane::Summary);
         }
         hidden
     }
 
-    /// The renderer reports whether the steps pane fit. If it did not and
-    /// had focus, focus moves to the file list next to it.
-    pub fn set_steps_visible(&mut self, visible: bool) {
-        self.steps_visible = visible;
-        if !visible && self.focus == Pane::Steps {
-            self.focus = Pane::Files;
-        }
+    /// Whether the step picker popup is open.
+    pub fn show_steps(&self) -> bool {
+        self.steps_open
     }
 
     pub fn analysis_state(&self) -> &AnalysisState {
@@ -1069,7 +1081,6 @@ impl App {
 
     pub fn focus_label(&self) -> &'static str {
         match self.focus {
-            Pane::Steps => "STEPS",
             Pane::Files => "FILES",
             Pane::Summary => "SUMMARY",
             Pane::Diff => "DIFF",
@@ -1637,6 +1648,8 @@ impl App {
                 self.steps = job.analysis.steps;
                 self.set_patches(job.patches);
                 self.selected_step = 0;
+                // A new split has nothing to go back to.
+                self.steps_origin = 0;
                 self.summary_scroll = 0;
                 self.diffs.clear();
                 self.loading = None;
@@ -1977,7 +1990,6 @@ impl App {
         match self.focus {
             Pane::Files => self.move_selection(if down { delta } else { -delta }),
             Pane::Diff => self.scroll_lines(if down { delta } else { -delta }),
-            Pane::Steps => self.move_step(if down { delta } else { -delta }),
             Pane::Summary => self.scroll_summary(if down { delta } else { -delta }),
         }
     }
@@ -1988,7 +2000,6 @@ impl App {
         match self.focus {
             Pane::Files => self.move_selection(if down { delta } else { -delta }),
             Pane::Diff => self.scroll_lines(if down { delta } else { -delta }),
-            Pane::Steps => self.move_step(if down { delta } else { -delta }),
             Pane::Summary => self.scroll_summary(if down { delta } else { -delta }),
         }
     }
@@ -1998,7 +2009,6 @@ impl App {
             Pane::Files => self.list_height,
             Pane::Diff => self.diff_height,
             Pane::Summary => self.summary_height,
-            Pane::Steps => self.list_height,
         }
     }
 
@@ -2231,6 +2241,11 @@ impl App {
             return;
         }
 
+        if self.steps_open {
+            self.handle_steps_key(key, chord);
+            return;
+        }
+
         if self.search.active {
             self.handle_search_key(key);
             return;
@@ -2331,6 +2346,7 @@ impl App {
             // Splitting.
             (_, KeyCode::Char('a')) => self.start_analysis(),
             (_, KeyCode::Char('F')) => self.open_graph(),
+            (_, KeyCode::Char('S')) => self.open_steps(),
             (_, KeyCode::Char('x')) => self.toggle_step_filter(),
             (_, KeyCode::Char('v')) => self.syntax_mode = !self.syntax_mode,
             (_, KeyCode::Char('s')) => {
@@ -2343,12 +2359,6 @@ impl App {
             }
             // With a count, G goes to that item or line rather than the end.
             (_, KeyCode::Char('G')) if count.is_some() => self.goto(count.unwrap()),
-
-            (Pane::Steps, KeyCode::Char('j') | KeyCode::Down) => self.move_step(steps),
-            (Pane::Steps, KeyCode::Char('k') | KeyCode::Up) => self.move_step(-steps),
-            (Pane::Steps, KeyCode::Enter) => self.focus = Pane::Files,
-            (Pane::Steps, KeyCode::Char('G')) => self.move_step(isize::MAX),
-            (Pane::Steps, KeyCode::Char('g')) => {}
 
             (Pane::Files, KeyCode::Char('j') | KeyCode::Down) => self.move_selection(steps),
             (Pane::Files, KeyCode::Char('k') | KeyCode::Up) => self.move_selection(-steps),
@@ -2390,6 +2400,77 @@ impl App {
         self.rebuild_displayed();
     }
 
+    /// `S`: open the step picker, remembering the step to return to.
+    fn open_steps(&mut self) {
+        self.pending = None;
+        self.count = None;
+        self.steps_origin = self.selected_step;
+        self.steps_open = true;
+    }
+
+    /// Close the step picker on the step it is on, ready to review its files.
+    fn pick_step(&mut self) {
+        self.steps_open = false;
+        self.focus = Pane::Files;
+    }
+
+    /// Close the step picker and go back to the step it was opened on.
+    fn cancel_steps(&mut self) {
+        self.steps_open = false;
+        self.select_step(self.steps_origin);
+    }
+
+    /// Keys while the step picker is open; nothing reaches the panes.
+    ///
+    /// The selection moves as you go, so the panes behind follow it:
+    /// `Enter` keeps the step, `Esc` returns to the one it was opened on.
+    fn handle_steps_key(&mut self, key: KeyEvent, chord: bool) {
+        if chord {
+            self.pending = None;
+            self.count = None;
+            return;
+        }
+        // A vim count, as in the panes: `3G` or `3gg` goes to step 3.
+        if let KeyCode::Char(c @ '0'..='9') = key.code
+            && (c != '0' || self.count.is_some())
+        {
+            self.pending = None;
+            let digit = c.to_digit(10).unwrap() as usize;
+            self.count = Some(
+                self.count
+                    .unwrap_or(0)
+                    .saturating_mul(10)
+                    .saturating_add(digit),
+            );
+            return;
+        }
+        let count = self.count.take();
+        let pending = self.pending.take();
+        let steps = count.map_or(1, |n| isize::try_from(n).unwrap_or(isize::MAX));
+        match key.code {
+            KeyCode::Esc if self.is_analyzing() => self.cancel_analysis(),
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('S') => self.cancel_steps(),
+            KeyCode::Enter => self.pick_step(),
+            KeyCode::Char('j') | KeyCode::Down => self.move_step(steps),
+            KeyCode::Char('k') | KeyCode::Up => self.move_step(-steps),
+            KeyCode::Char('g') if pending == Some(Pending::G) => {
+                self.select_step(count.map_or(0, |n| n.saturating_sub(1)))
+            }
+            KeyCode::Char('g') => {
+                self.pending = Some(Pending::G);
+                self.count = count;
+            }
+            KeyCode::Char('G') => match count {
+                Some(n) => self.select_step(n.saturating_sub(1)),
+                None => self.move_step(isize::MAX),
+            },
+            KeyCode::Home => self.select_step(0),
+            KeyCode::End => self.move_step(isize::MAX),
+            KeyCode::Char('a') => self.start_analysis(),
+            _ => {}
+        }
+    }
+
     /// Handle the second key of a two key motion. Returns true when the key
     /// was consumed.
     fn complete_pending(&mut self, pending: Pending, key: &KeyEvent, count: Option<usize>) -> bool {
@@ -2401,7 +2482,7 @@ impl App {
                         return true;
                     }
                     match self.focus {
-                        Pane::Files | Pane::Steps => self.move_selection_or_step(isize::MIN),
+                        Pane::Files => self.move_selection(isize::MIN),
                         Pane::Diff => self.jump_cursor(false),
                         Pane::Summary => self.scroll_summary(isize::MIN),
                     }
@@ -2445,7 +2526,6 @@ impl App {
     fn goto(&mut self, n: usize) {
         let index = n.saturating_sub(1);
         match self.focus {
-            Pane::Steps => self.select_step(index),
             Pane::Files => self.select(index),
             Pane::Summary => {
                 self.summary_scroll = 0;
@@ -2484,14 +2564,6 @@ impl App {
         self.cursor = index;
         if self.cursor < self.offset || self.cursor >= self.offset + self.diff_height {
             self.offset = self.cursor.saturating_sub(self.diff_height / 2);
-        }
-    }
-
-    /// `gg` from a pane that moves a selection rather than a cursor.
-    fn move_selection_or_step(&mut self, delta: isize) {
-        match self.focus {
-            Pane::Steps => self.move_step(delta),
-            _ => self.move_selection(delta),
         }
     }
 }
@@ -2596,12 +2668,11 @@ index 3333333..4444444 100644
 
     #[test]
     fn pane_cycling_goes_around() {
-        assert_eq!(next_pane(Pane::Steps, &[]), Pane::Files);
         assert_eq!(next_pane(Pane::Files, &[]), Pane::Summary);
         assert_eq!(next_pane(Pane::Summary, &[]), Pane::Diff);
-        assert_eq!(next_pane(Pane::Diff, &[]), Pane::Steps);
-        assert_eq!(previous_pane(Pane::Files, &[]), Pane::Steps);
-        assert_eq!(previous_pane(Pane::Steps, &[]), Pane::Diff);
+        assert_eq!(next_pane(Pane::Diff, &[]), Pane::Files);
+        assert_eq!(previous_pane(Pane::Files, &[]), Pane::Diff);
+        assert_eq!(previous_pane(Pane::Diff, &[]), Pane::Summary);
     }
 
     #[test]
@@ -2610,9 +2681,9 @@ index 3333333..4444444 100644
         // neighbours in both directions.
         assert_eq!(next_pane(Pane::Files, &[Pane::Summary]), Pane::Diff);
         assert_eq!(previous_pane(Pane::Diff, &[Pane::Summary]), Pane::Files);
-        // Wrapping still works around the two-column cycle.
-        assert_eq!(next_pane(Pane::Diff, &[Pane::Summary]), Pane::Steps);
-        assert_eq!(previous_pane(Pane::Steps, &[Pane::Summary]), Pane::Diff);
+        // Wrapping still works around the two-pane cycle.
+        assert_eq!(next_pane(Pane::Diff, &[Pane::Summary]), Pane::Files);
+        assert_eq!(previous_pane(Pane::Files, &[Pane::Summary]), Pane::Diff);
     }
 
     /// An app with a split already in hand, as if analysis had finished.
@@ -2671,12 +2742,13 @@ index 3333333..4444444 100644
     }
 
     #[test]
-    fn renders_all_four_panes() {
+    fn renders_all_three_panes() {
         let mut app = analyzed();
         let text = screen(&mut app);
-        // The steps and files panes are labelled; the summary pane carries the
-        // step's title and the diff pane carries the file's path.
-        assert!(text.contains("Steps (1)"), "{text}");
+        // The files pane is labelled; the summary pane carries the step's
+        // title and the diff pane carries the file's path. The step list is
+        // a popup, closed until asked for.
+        assert!(!text.contains("Steps (1)"), "{text}");
         assert!(text.contains("Files (1) of 1"), "{text}");
         assert!(text.contains("1 · Switch main to new()"), "{text}");
         assert!(text.contains("src/main.rs modified"), "{text}");
@@ -2753,13 +2825,16 @@ index 3333333..4444444 100644
     }
 
     #[test]
-    fn before_analysis_the_steps_pane_says_so() {
+    fn before_analysis_the_step_picker_says_so() {
         let mut app = App::new(
             git::synthetic_review("HEAD"),
             vec![git::synthetic_file("src/main.rs", 2, 1)],
             Config::default(),
             Arc::new(Runtime::new().unwrap()),
         );
+        let text = screen(&mut app);
+        assert!(text.contains("a: split"), "{text}");
+        press(&mut app, KeyCode::Char('S'));
         let text = screen(&mut app);
         assert!(text.contains("press a to split"), "{text}");
     }
@@ -2944,7 +3019,7 @@ index 3333333..4444444 100644
     #[test]
     fn a_count_with_g_goes_to_that_step() {
         let mut app = two_files();
-        app.focus = Pane::Steps;
+        press(&mut app, KeyCode::Char('S'));
         // A digit on its own is only the start of a count.
         keys(&mut app, "2");
         assert_eq!(app.selected_step(), 0);
@@ -3023,7 +3098,7 @@ index 3333333..4444444 100644
     }
 
     #[test]
-    fn tab_cycles_all_four_panes() {
+    fn tab_cycles_all_three_panes() {
         let mut app = two_files();
         app.focus = Pane::Files;
         let seen = [
@@ -3041,7 +3116,7 @@ index 3333333..4444444 100644
                 app.focus()
             },
         ];
-        assert_eq!(seen, [Pane::Files, Pane::Summary, Pane::Diff, Pane::Steps]);
+        assert_eq!(seen, [Pane::Files, Pane::Summary, Pane::Diff, Pane::Files]);
     }
 
     #[test]
@@ -3049,7 +3124,7 @@ index 3333333..4444444 100644
         let mut app = two_files();
         app.focus = Pane::Files;
         press(&mut app, KeyCode::Char('h'));
-        assert_eq!(app.focus(), Pane::Steps);
+        assert_eq!(app.focus(), Pane::Diff);
         press(&mut app, KeyCode::Char('l'));
         assert_eq!(app.focus(), Pane::Files);
 
@@ -3095,11 +3170,50 @@ index 3333333..4444444 100644
     #[test]
     fn step_navigation_with_j_and_k() {
         let mut app = two_files();
-        app.focus = Pane::Steps;
+        press(&mut app, KeyCode::Char('S'));
+        assert!(app.show_steps());
         press(&mut app, KeyCode::Char('j'));
         assert_eq!(app.selected_step(), 1);
         press(&mut app, KeyCode::Char('k'));
         assert_eq!(app.selected_step(), 0);
+        // Keys stay in the popup: j did not move the file list.
+        assert_eq!(app.selected, 0);
+    }
+
+    #[test]
+    fn the_step_picker_keeps_a_pick_and_reverts_a_cancel() {
+        let mut app = two_files();
+        app.focus = Pane::Diff;
+        press(&mut app, KeyCode::Char('S'));
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.selected_step(), 1);
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.show_steps());
+        assert_eq!(app.selected_step(), 0);
+        assert_eq!(app.focus(), Pane::Diff);
+
+        press(&mut app, KeyCode::Char('S'));
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Enter);
+        assert!(!app.show_steps());
+        assert_eq!(app.selected_step(), 1);
+        // Picking a step moves on to its files.
+        assert_eq!(app.focus(), Pane::Files);
+    }
+
+    #[test]
+    fn the_step_picker_draws_over_the_panes() {
+        let mut app = two_files();
+        let closed = screen(&mut app);
+        assert!(!closed.contains("Steps (2)"), "{closed}");
+        press(&mut app, KeyCode::Char('S'));
+        let open = screen(&mut app);
+        assert!(open.contains("Steps (2)"), "{open}");
+        assert!(open.contains("enter pick"), "{open}");
+        assert!(open.contains(" STEPS "), "{open}");
+        // It still fits on a narrow terminal, which the old column did not.
+        let narrow = render(&mut app, 50, 12);
+        assert!(narrow.contains("Steps (2)"), "{narrow}");
     }
 
     #[test]
@@ -3216,10 +3330,11 @@ index 3333333..4444444 100644
         press(&mut app, KeyCode::Char('G'));
         assert_eq!(app.selected_file_index(), Some(1));
 
-        app.focus = Pane::Steps;
+        press(&mut app, KeyCode::Char('S'));
         app.select_step(1);
         press(&mut app, KeyCode::Char('G'));
         assert_eq!(app.selected_step(), 1);
+        press(&mut app, KeyCode::Enter);
 
         app.focus = Pane::Diff;
         press(&mut app, KeyCode::Char('j'));
@@ -3255,9 +3370,8 @@ index 3333333..4444444 100644
             row,
             modifiers: KeyModifiers::NONE,
         };
+        app.focus = Pane::Diff;
         app.handle_mouse(click(1, 1), &panes);
-        assert_eq!(app.focus(), Pane::Steps);
-        app.handle_mouse(click(26, 1), &panes);
         assert_eq!(app.focus(), Pane::Files);
         app.handle_mouse(click(area.x, 1), &panes);
         assert_eq!(app.focus(), Pane::Summary);
@@ -3293,11 +3407,6 @@ index 3333333..4444444 100644
         app.steps.push(app.steps[0].clone());
         app.files.push(git::synthetic_file("src/lib.rs", 1, 1));
         let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
-        let mut panes = None;
-        terminal
-            .draw(|frame| panes = Some(ui::draw(frame, &mut app)))
-            .unwrap();
-        let panes = panes.unwrap();
         let click = |column, row| MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column,
@@ -3305,14 +3414,36 @@ index 3333333..4444444 100644
             modifiers: KeyModifiers::NONE,
         };
 
+        // A click outside the open picker cancels it.
+        press(&mut app, KeyCode::Char('S'));
+        app.move_step(1);
+        let mut panes = None;
+        terminal
+            .draw(|frame| panes = Some(ui::draw(frame, &mut app)))
+            .unwrap();
+        let panes = panes.unwrap();
+        app.handle_mouse(click(0, 0), &panes);
+        assert!(!app.show_steps());
         assert_eq!(app.selected_step(), 0);
+
+        // A click on a step picks it.
+        press(&mut app, KeyCode::Char('S'));
+        let mut panes = None;
+        terminal
+            .draw(|frame| panes = Some(ui::draw(frame, &mut app)))
+            .unwrap();
+        let panes = panes.unwrap();
         let steps = panes.steps_content();
         app.handle_mouse(click(steps.x, steps.y + 1), &panes);
-        assert_eq!(app.focus(), Pane::Steps);
+        assert!(!app.show_steps());
+        assert_eq!(app.focus(), Pane::Files);
         assert_eq!(app.selected_step(), 1);
-        // A click below the last step only focuses.
-        app.handle_mouse(click(steps.x, steps.bottom() - 1), &panes);
-        assert_eq!(app.selected_step(), 1);
+
+        let mut panes = None;
+        terminal
+            .draw(|frame| panes = Some(ui::draw(frame, &mut app)))
+            .unwrap();
+        let panes = panes.unwrap();
 
         app.step_filter = false;
         app.rebuild_displayed();
@@ -3338,12 +3469,6 @@ index 3333333..4444444 100644
             row,
             modifiers: KeyModifiers::NONE,
         };
-
-        let steps = panes.steps_content();
-        app.handle_mouse(wheel(MouseEventKind::ScrollDown, steps.x, steps.y), &panes);
-        assert_eq!(app.selected_step(), 1);
-        app.handle_mouse(wheel(MouseEventKind::ScrollUp, steps.x, steps.y), &panes);
-        assert_eq!(app.selected_step(), 0);
 
         let diff = panes.diff_content();
         assert_eq!(app.cursor, 0);
@@ -3510,20 +3635,26 @@ index 3333333..4444444 100644
     }
 
     #[test]
-    fn a_narrow_terminal_hides_the_steps_pane_from_focus() {
+    fn the_wheel_moves_the_open_step_picker() {
         let mut app = two_files();
-        app.focus = Pane::Steps;
-        // Below 70 columns the steps pane is not drawn.
-        let _ = render(&mut app, 60, 20);
-        assert_eq!(app.focus(), Pane::Files);
-        press(&mut app, KeyCode::Char('h'));
-        assert_eq!(app.focus(), Pane::Diff);
-        press(&mut app, KeyCode::Tab);
-        assert_eq!(app.focus(), Pane::Files);
-        // Widening the terminal brings it back into the cycle.
-        let _ = render(&mut app, 120, 20);
-        press(&mut app, KeyCode::Char('h'));
-        assert_eq!(app.focus(), Pane::Steps);
+        press(&mut app, KeyCode::Char('S'));
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        let mut panes = None;
+        terminal
+            .draw(|frame| panes = Some(ui::draw(frame, &mut app)))
+            .unwrap();
+        let panes = panes.unwrap();
+        let wheel = |kind| MouseEvent {
+            kind,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.handle_mouse(wheel(MouseEventKind::ScrollDown), &panes);
+        assert_eq!(app.selected_step(), 1);
+        app.handle_mouse(wheel(MouseEventKind::ScrollUp), &panes);
+        assert_eq!(app.selected_step(), 0);
+        assert!(app.show_steps());
     }
 
     fn chord(app: &mut App, character: char) {

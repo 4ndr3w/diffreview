@@ -21,6 +21,7 @@ const META: Color = MUTED;
 const SCROLLBAR: u16 = 1;
 
 pub struct PaneAreas {
+    /// The step picker popup, or an empty rect when it is closed.
     steps: Rect,
     files: Rect,
     summary: Rect,
@@ -30,7 +31,6 @@ pub struct PaneAreas {
 impl PaneAreas {
     pub fn pane_at(&self, x: u16, y: u16) -> Option<Pane> {
         [
-            (Pane::Steps, self.steps),
             (Pane::Files, self.files),
             (Pane::Summary, self.summary),
             (Pane::Diff, self.diff),
@@ -41,6 +41,10 @@ impl PaneAreas {
 
     pub fn diff_content(&self) -> Rect {
         content_area(Block::bordered().inner(self.diff))
+    }
+
+    pub fn steps_popup(&self) -> Rect {
+        self.steps
     }
 
     pub fn steps_content(&self) -> Rect {
@@ -61,7 +65,6 @@ fn layout(area: Rect, summary: bool) -> (Rect, PaneAreas, Rect) {
     .split(area);
 
     let columns = Layout::horizontal([
-        Constraint::Length(steps_width(area.width)),
         Constraint::Length(files_width(area.width)),
         Constraint::Min(1),
     ])
@@ -69,19 +72,19 @@ fn layout(area: Rect, summary: bool) -> (Rect, PaneAreas, Rect) {
 
     let (summary, diff) = if summary {
         let column = Layout::vertical([
-            Constraint::Length(summary_height(columns[2].height)),
+            Constraint::Length(summary_height(columns[1].height)),
             Constraint::Min(3),
         ])
-        .split(columns[2]);
+        .split(columns[1]);
         (column[0], column[1])
     } else {
-        (Rect::default(), columns[2])
+        (Rect::default(), columns[1])
     };
     (
         rows[0],
         PaneAreas {
-            steps: columns[0],
-            files: columns[1],
+            steps: Rect::default(),
+            files: columns[0],
             summary,
             diff,
         },
@@ -91,18 +94,21 @@ fn layout(area: Rect, summary: bool) -> (Rect, PaneAreas, Rect) {
 
 pub fn draw(frame: &mut Frame, app: &mut App) -> PaneAreas {
     let area = frame.area();
-    let (header, panes, footer) = layout(area, app.show_summary() && app.step_count() > 0);
+    let (header, mut panes, footer) = layout(area, app.show_summary() && app.step_count() > 0);
     frame.render_widget(Block::new().style(theme::text().bg(CANVAS)), area);
     frame.render_widget(Block::new().style(Style::new().bg(ELEVATED)), header);
     frame.render_widget(Block::new().style(Style::new().bg(ELEVATED)), footer);
     draw_header(frame, header, app);
-    draw_steps(frame, panes.steps, app);
     draw_files(frame, panes.files, app);
     if panes.summary.height > 0 {
         draw_summary(frame, panes.summary, app);
     }
     draw_diff(frame, panes.diff, app);
     draw_footer(frame, footer, app);
+    if app.show_steps() {
+        panes.steps = steps_popup(area, app.step_count());
+        draw_steps(frame, panes.steps, app);
+    }
     if app.show_graph() {
         draw_graph(frame, area, app);
     }
@@ -112,24 +118,33 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> PaneAreas {
     panes
 }
 
-/// The step list gets a narrow column: titles are capped at 60 characters by
-/// the prompt, so this trades diff width for legibility. Below 70 columns the
-/// pane is dropped entirely rather than squeezed into uselessness.
-fn steps_width(available: u16) -> u16 {
-    if available < 70 {
-        return 0;
-    }
-    (available / 4).clamp(18, 40)
-}
-
 /// The file list gets about a third of the width, but never so much that the
 /// diff becomes unusable.
 fn files_width(available: u16) -> u16 {
-    let for_files = available.saturating_sub(steps_width(available));
-    if for_files < 40 {
-        (for_files / 4).max(6)
+    if available < 40 {
+        (available / 4).max(6)
     } else {
-        (for_files / 3).clamp(20, 44)
+        (available / 3).clamp(20, 44)
+    }
+}
+
+/// The step picker sits centred over the panes. Titles are capped at 60
+/// characters by the prompt, so it is wide enough for one with its number
+/// and line counts, and tall enough for every step, as far as the screen
+/// allows: the header and footer rows stay visible.
+fn steps_popup(area: Rect, steps: usize) -> Rect {
+    let width = area.width.saturating_sub(4).min(80);
+    // One row per step inside the borders; a single row for the hint when
+    // there are none yet.
+    let wanted = u16::try_from(steps.max(1))
+        .unwrap_or(u16::MAX)
+        .saturating_add(2);
+    let height = wanted.min(area.height.saturating_sub(2));
+    Rect {
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
     }
 }
 
@@ -141,9 +156,9 @@ fn summary_height(column: u16) -> u16 {
     (column / 4).max(3).min(column.saturating_sub(3))
 }
 
+/// The step picker: every step with its number and line counts.
 fn draw_steps(frame: &mut Frame, area: Rect, app: &mut App) {
-    app.set_steps_visible(area.width > 0);
-    if area.width == 0 {
+    if area.width == 0 || area.height == 0 {
         return;
     }
     let title = if app.step_count() == 0 {
@@ -151,8 +166,19 @@ fn draw_steps(frame: &mut Frame, area: Rect, app: &mut App) {
     } else {
         format!(" Steps ({}) ", app.step_count())
     };
-    let block = panel(Line::from(title), app.focus() == Pane::Steps, "");
+    let block = Block::bordered()
+        .title(Line::styled(title, theme::section()))
+        .border_style(Style::new().fg(CYAN))
+        .style(theme::text().bg(ELEVATED))
+        .title_bottom(
+            Line::from(Span::styled(
+                " j/k move · NG step N · enter pick · esc cancel ",
+                theme::muted(),
+            ))
+            .right_aligned(),
+        );
     let inner = block.inner(area);
+    frame.render_widget(Clear, area);
     frame.render_widget(block, area);
 
     if app.is_analyzing() {
@@ -291,26 +317,30 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
     }
 
     let hints: &[(&str, &str)] = match app.focus() {
-        Pane::Steps => &[
+        _ if app.show_steps() => &[
             ("j/k", "move"),
-            ("]s [s", "step"),
             ("NG", "step N"),
-            ("a", "split"),
-            ("F", "data flow"),
+            ("enter", "pick"),
+            ("esc", "cancel"),
         ],
         Pane::Files if app.show_summary() && app.step_count() > 0 => &[
             ("j/k", "move"),
-            ("h/l", "steps / summary"),
-            ("Ctrl-d/u", "half page"),
+            ("h/l", "diff / summary"),
+            ("S", "steps"),
             ("x", "all/step files"),
         ],
         Pane::Files => &[
             ("j/k", "move"),
-            ("h/l", "steps / diff"),
-            ("Ctrl-d/u", "half page"),
+            ("h/l", "diff"),
+            ("S", "steps"),
             ("x", "all/step files"),
         ],
-        Pane::Summary => &[("j/k", "scroll"), ("l", "diff"), ("s", "hide")],
+        Pane::Summary => &[
+            ("j/k", "scroll"),
+            ("l", "diff"),
+            ("S", "steps"),
+            ("s", "hide"),
+        ],
         Pane::Diff => &[
             ("j/k", "move"),
             ("Ctrl-d/u", "half page"),
@@ -320,8 +350,13 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
         ],
     };
 
+    let label = if app.show_steps() {
+        "STEPS"
+    } else {
+        app.focus_label()
+    };
     let mut spans = vec![Span::styled(
-        format!(" {} ", app.focus_label()),
+        format!(" {label} "),
         theme::badge(theme::GREEN),
     )];
     for (key, action) in hints {
@@ -425,7 +460,7 @@ fn draw_files(frame: &mut Frame, area: Rect, app: &mut App) {
 /// The selected step's notes: what it changes, why, and what to check.
 fn draw_summary(frame: &mut Frame, area: Rect, app: &mut App) {
     let position = format!(" {} / {} ", app.selected_step() + 1, app.step_count());
-    // The steps pane is narrow and truncates, so the full title goes here.
+    // The step picker is closed most of the time, so the title goes here too.
     let heading = match app.current_step() {
         Some(step) => format!(" {} · {} ", app.selected_step() + 1, step.title()),
         None => " Summary ".to_string(),
@@ -961,7 +996,8 @@ fn draw_help(frame: &mut Frame, area: Rect) {
             "Enter",
             "comment on a line, or edit its comment; save empty to delete",
         ),
-        key("j / k, NG", "move / go to step N"),
+        key("S", "pick a step from a list"),
+        key("  j/k NG Enter Esc", "move, step N, pick, cancel"),
         key("]s / [s", "next / previous step"),
         key("x", "show all files, or one step's"),
         key("s", "show / hide the summary pane"),

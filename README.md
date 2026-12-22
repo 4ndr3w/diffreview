@@ -64,6 +64,7 @@ Run `diffreview --help` for the full list.
 | `v` | switch between Unified and Syntax view |
 | `Enter` | comment on the line under the cursor |
 | `a` | split the diff into review steps |
+| `S` | pick a step from a popup list |
 | `]s` / `[s` | next / previous step |
 | `F` | show the data-flow graph |
 | `?` | help |
@@ -87,7 +88,8 @@ A model can help with large diffs in two ways:
 - **Review steps** (`a`, or `-a` on startup): the diff is split into an
   ordered series of steps, each with its own summary and slice of the diff.
   Every hunk lands in exactly one step, and the status bar confirms the split
-  covers the whole diff.
+  covers the whole diff. Press `S` to pick a step from a popup list: the panes
+  follow the selection, `Enter` keeps it and `Esc` goes back.
 - **Data-flow graph** (`F`): boxes and arrows showing which functions, types
   and modules now pass data to each other. Select an edge with `j` / `k` and
   press `Enter` to jump to its code, or `y` to copy the graph as Mermaid.
