@@ -257,6 +257,9 @@ pub struct App {
     message: Option<String>,
     should_quit: bool,
     draft: Option<Comment>,
+    /// Char index of the insertion point in the draft, in chars from its
+    /// start. Typing, backspace and paste act here, not only at the end.
+    draft_cursor: usize,
     /// The saved comment the draft is editing, hidden while it is.
     editing: Option<usize>,
     comments: Vec<Comment>,
@@ -340,6 +343,7 @@ impl App {
             message: None,
             should_quit: false,
             draft: None,
+            draft_cursor: 0,
             editing: None,
             comments: Vec::new(),
             clipboard_pending: false,
@@ -786,6 +790,11 @@ impl App {
         self.draft.as_ref()
     }
 
+    /// Char index of the insertion point in the draft.
+    pub fn draft_cursor(&self) -> usize {
+        self.draft_cursor
+    }
+
     /// Every saved comment, in the order they were made.
     pub fn comments(&self) -> &[Comment] {
         &self.comments
@@ -822,6 +831,8 @@ impl App {
                 .editing
                 .map(|index| self.comments[index].text.clone())
                 .unwrap_or_default();
+            // Start at the end, as typing used to always append there.
+            self.draft_cursor = text.chars().count();
             self.draft = Some(Comment {
                 anchor,
                 text,
@@ -837,9 +848,16 @@ impl App {
         let Some(draft) = self.draft.as_mut() else {
             return;
         };
+        // Byte offset of a char index in `text`, or its end past the last.
+        let byte_index = |text: &str, char_index: usize| -> usize {
+            text.char_indices()
+                .nth(char_index)
+                .map_or(text.len(), |(byte, _)| byte)
+        };
         match key.code {
             KeyCode::Esc => {
                 self.draft = None;
+                self.draft_cursor = 0;
                 self.editing = None;
             }
             KeyCode::Enter => {
@@ -884,10 +902,37 @@ impl App {
                         }
                     }
                 }
+                self.draft_cursor = 0;
                 self.clipboard_pending = true;
             }
+            KeyCode::Left => {
+                self.draft_cursor = self.draft_cursor.saturating_sub(1);
+            }
+            KeyCode::Right => {
+                if self.draft_cursor < draft.text.chars().count() {
+                    self.draft_cursor += 1;
+                }
+            }
+            KeyCode::Home => {
+                self.draft_cursor = 0;
+            }
+            KeyCode::End => {
+                self.draft_cursor = draft.text.chars().count();
+            }
             KeyCode::Backspace => {
-                draft.text.pop();
+                if self.draft_cursor > 0 {
+                    let start = byte_index(&draft.text, self.draft_cursor - 1);
+                    let end = byte_index(&draft.text, self.draft_cursor);
+                    draft.text.drain(start..end);
+                    self.draft_cursor -= 1;
+                }
+            }
+            KeyCode::Delete => {
+                if self.draft_cursor < draft.text.chars().count() {
+                    let start = byte_index(&draft.text, self.draft_cursor);
+                    let end = byte_index(&draft.text, self.draft_cursor + 1);
+                    draft.text.drain(start..end);
+                }
             }
             KeyCode::Char(c)
                 if !c.is_control()
@@ -895,7 +940,9 @@ impl App {
                         KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
                     ) =>
             {
-                draft.text.push(c)
+                let at = byte_index(&draft.text, self.draft_cursor);
+                draft.text.insert(at, c);
+                self.draft_cursor += 1;
             }
             _ => {}
         }
@@ -1068,7 +1115,13 @@ impl App {
             })
             .collect();
         if let Some(draft) = self.draft.as_mut() {
-            draft.text.push_str(&text);
+            let at = draft
+                .text
+                .char_indices()
+                .nth(self.draft_cursor)
+                .map_or(draft.text.len(), |(byte, _)| byte);
+            draft.text.insert_str(at, &text);
+            self.draft_cursor += text.chars().count();
         } else if self.search.active {
             self.search.query.push_str(&text);
             self.refresh_matches();
@@ -3632,6 +3685,61 @@ index 3333333..4444444 100644
         assert_eq!(app.draft().unwrap().text, "line one q ?");
         assert!(!app.clipboard_pending);
         assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn arrow_keys_move_the_draft_cursor_and_editing_follows_it() {
+        let mut app = analyzed();
+        app.focus = Pane::Diff;
+        app.jump_cursor(true);
+        press(&mut app, KeyCode::Enter);
+        let type_text = |app: &mut App, text: &str| {
+            for ch in text.chars() {
+                press(app, KeyCode::Char(ch));
+            }
+        };
+        type_text(&mut app, "café");
+        assert_eq!(app.draft_cursor(), 4);
+
+        // Left moves one char at a time, over a multibyte char too.
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Left);
+        assert_eq!(app.draft_cursor(), 2);
+        type_text(&mut app, "X");
+        assert_eq!(app.draft().unwrap().text, "caXfé");
+        assert_eq!(app.draft_cursor(), 3);
+        // Backspace removes the char before the cursor, not the last one.
+        press(&mut app, KeyCode::Backspace);
+        assert_eq!(app.draft().unwrap().text, "café");
+        assert_eq!(app.draft_cursor(), 2);
+        // Paste and Delete act at the cursor as well.
+        app.handle_paste("!");
+        assert_eq!(app.draft().unwrap().text, "ca!fé");
+        assert_eq!(app.draft_cursor(), 3);
+        press(&mut app, KeyCode::Delete);
+        assert_eq!(app.draft().unwrap().text, "ca!é");
+        assert_eq!(app.draft_cursor(), 3);
+
+        // The ends stop instead of running past the text.
+        press(&mut app, KeyCode::Home);
+        press(&mut app, KeyCode::Left);
+        assert_eq!(app.draft_cursor(), 0);
+        press(&mut app, KeyCode::Backspace);
+        assert_eq!(app.draft().unwrap().text, "ca!é");
+        press(&mut app, KeyCode::End);
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.draft_cursor(), 4);
+
+        // Editing a saved comment opens at its end, ready to append.
+        press(&mut app, KeyCode::Enter);
+        app.clipboard_pending = false;
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.draft_cursor(), "ca!é".chars().count());
+        press(&mut app, KeyCode::Left);
+        type_text(&mut app, "?");
+        assert_eq!(app.draft().unwrap().text, "ca!?é");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.comments[0].text, "ca!?é");
     }
 
     #[test]

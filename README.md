@@ -75,7 +75,8 @@ You can also use the mouse to click panes, select items, and scroll.
 ## Comments
 
 On a diff line, press `Enter`, type your comment, then press `Enter` to save it
-or `Esc` to cancel. Each time you save, diffreview copies all of your comments
+or `Esc` to cancel. Use `←` / `→` to move by character while typing. Each time
+you save, diffreview copies all of your comments
 to the clipboard through OSC 52. Your terminal must allow OSC 52 for this. To
 also write the comments to a file on exit, pass `--comments-out PATH`.
 

@@ -295,7 +295,9 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
                 theme::muted(),
             ),
             Span::styled("esc", theme::key()),
-            Span::styled(" to cancel", theme::muted()),
+            Span::styled(" to cancel · ", theme::muted()),
+            Span::styled("←/→", theme::key()),
+            Span::styled(" move", theme::muted()),
         ]);
         frame.render_widget(prompt, area);
         return;
@@ -638,18 +640,23 @@ fn draw_diff(frame: &mut Frame, area: Rect, app: &mut App) {
     let width = usize::from(content.width);
     // Comments go under their line, indented to the code past the gutters.
     let indent = diff.old_width + diff.new_width + 2;
-    let notes = |app: &App, index: usize| -> Vec<Line<'static>> {
-        let mut rows: Vec<Line<'static>> = app
-            .comments_at(index)
-            .into_iter()
-            .flat_map(|text| comment_rows(text, indent, width, false))
-            .collect();
+    // The second value is the draft cursor's position within these rows:
+    // its row offset from the first note and its column in the pane.
+    let notes = |app: &App, index: usize| -> (Vec<Line<'static>>, Option<(usize, usize)>) {
+        let mut rows = Vec::new();
+        for text in app.comments_at(index) {
+            rows.extend(comment_rows(text, indent, width, false, None).0);
+        }
+        let mut draft_pos = None;
         if Some(index) == cursor
             && let Some(draft) = app.draft()
         {
-            rows.extend(comment_rows(&draft.text, indent, width, true));
+            let (draft_rows, pos) =
+                comment_rows(&draft.text, indent, width, true, Some(app.draft_cursor()));
+            draft_pos = pos.map(|(row, column)| (rows.len() + row, column));
+            rows.extend(draft_rows);
         }
-        rows
+        (rows, draft_pos)
     };
 
     // The comments on the lines above the cursor push it down, so scroll on
@@ -661,10 +668,10 @@ fn draw_diff(frame: &mut Frame, area: Rect, app: &mut App) {
                 .iter()
                 .copied()
                 .take_while(|&index| index != cursor_line)
-                .map(|index| 1 + notes(app, index).len())
+                .map(|index| 1 + notes(app, index).0.len())
                 .sum::<usize>()
                 + 1
-                + notes(app, cursor_line).len()
+                + notes(app, cursor_line).0.len()
         };
         while offset < app.diff_cursor() && rows_from(app, offset) > height {
             offset += 1;
@@ -688,12 +695,14 @@ fn draw_diff(frame: &mut Frame, area: Rect, app: &mut App) {
             syntax.and_then(|syntax| syntax.spans(&diff.lines[index])),
         ));
         rows.push(Some(app.diff_offset() + position));
-        for note in notes(app, index) {
+        let (note_lines, draft_pos) = notes(app, index);
+        let base = lines.len();
+        for note in note_lines {
             lines.push(note);
             rows.push(None);
         }
-        if Some(index) == cursor && app.draft().is_some() {
-            draft_end = lines.last().map(|line| (lines.len() - 1, line.width()));
+        if let Some((row, column)) = draft_pos {
+            draft_end = Some((base + row, column));
         }
     }
     lines.truncate(height);
@@ -773,7 +782,18 @@ fn panel(title: Line<'static>, focused: bool, position: &str) -> Block<'static> 
 /// A comment as rows under its diff line: a bar in the gutter, then the text
 /// wrapped to the pane. A draft is marked as such and always gets a row, even
 /// while empty, for the cursor to sit on.
-fn comment_rows(text: &str, indent: usize, width: usize, draft: bool) -> Vec<Line<'static>> {
+///
+/// The second value, when `cursor` is given, is where that char index sits
+/// in the wrapped rows: its row from the first and its column in the pane,
+/// prefix included, so the terminal cursor can be placed there.
+fn comment_rows(
+    text: &str,
+    indent: usize,
+    width: usize,
+    draft: bool,
+    cursor: Option<usize>,
+) -> (Vec<Line<'static>>, Option<(usize, usize)>) {
+    let cursor = cursor.map(|index| index.min(text.chars().count()));
     let lead = if draft { "▌ ✎ " } else { "▌ " };
     let prefix = format!("{}{lead}", " ".repeat(indent));
     let prefix_width = Line::raw(prefix.as_str()).width();
@@ -787,14 +807,22 @@ fn comment_rows(text: &str, indent: usize, width: usize, draft: bool) -> Vec<Lin
 
     let mut wrapped = vec![String::new()];
     let mut used = 0;
-    for ch in text.chars() {
+    let mut cursor_pos = None;
+    for (index, ch) in text.chars().enumerate() {
         let w = Span::raw(ch.to_string()).width();
         if used + w > available && used > 0 {
             wrapped.push(String::new());
             used = 0;
         }
+        if cursor == Some(index) {
+            cursor_pos = Some((wrapped.len() - 1, prefix_width + used));
+        }
         wrapped.last_mut().unwrap().push(ch);
         used += w;
+    }
+    if cursor == Some(text.chars().count()) {
+        // Past the last char, on whatever row it landed on.
+        cursor_pos = Some((wrapped.len() - 1, prefix_width + used));
     }
 
     let (bar, body) = if draft {
@@ -806,7 +834,7 @@ fn comment_rows(text: &str, indent: usize, width: usize, draft: bool) -> Vec<Lin
         )
     };
     let blank = " ".repeat(prefix_width.saturating_sub(2));
-    wrapped
+    let rows = wrapped
         .into_iter()
         .enumerate()
         .map(|(row, chunk)| {
@@ -818,7 +846,8 @@ fn comment_rows(text: &str, indent: usize, width: usize, draft: bool) -> Vec<Lin
             Line::from(vec![Span::styled(lead, bar), Span::styled(chunk, body)])
                 .style(Style::new().bg(ELEVATED))
         })
-        .collect()
+        .collect::<Vec<_>>();
+    (rows, cursor_pos)
 }
 
 /// Build one rendered diff line: two line number gutters, a marker, and the
@@ -1224,6 +1253,24 @@ mod tests {
         let spans = highlight("İxİx", "x", TEXT);
         let rebuilt: String = spans.iter().map(|span| span.content.as_ref()).collect();
         assert_eq!(rebuilt, "İxİx");
+    }
+
+    #[test]
+    fn draft_cursor_position_follows_wrapping() {
+        // Indent 0, so the draft prefix "▌ ✎ " is four columns wide and a
+        // ten-column pane wraps the text every six chars.
+        let pos = |text: &str, cursor: usize| comment_rows(text, 0, 10, true, Some(cursor)).1;
+        assert_eq!(pos("", 0), Some((0, 4)));
+        assert_eq!(pos("abcdefgh", 0), Some((0, 4)));
+        assert_eq!(pos("abcdefgh", 3), Some((0, 7)));
+        // The first char of a wrapped row sits at its prefix, not at the
+        // end of the previous row.
+        assert_eq!(pos("abcdefgh", 6), Some((1, 4)));
+        assert_eq!(pos("abcdefgh", 8), Some((1, 6)));
+        // A wide char counts for two columns.
+        assert_eq!(pos("a中b", 2), Some((0, 7)));
+        // Past the end clamps to the end.
+        assert_eq!(pos("ab", 99), Some((0, 6)));
     }
 
     #[test]
