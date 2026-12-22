@@ -72,6 +72,16 @@ EOF
 run "object-form entry is recognised" 0 "$install" --config "$tmp/other/cli.json"
 assert_json "$tmp/other/cli.json" "len(data['plugins']) == 1"
 
+# 4b. Duplicate entries are deduplicated without dropping hand-set options.
+mkdir -p "$tmp/dup"
+cat >"$tmp/dup/cli.json" <<EOF
+{"plugins": ["$plugin_dir", {"package": "$plugin_dir", "options": {"model": "provider/model-id"}}]}
+EOF
+run "duplicate entries are deduplicated" 0 "$install" --config "$tmp/dup/cli.json"
+assert_json "$tmp/dup/cli.json" "len(data['plugins']) == 1"
+assert_json "$tmp/dup/cli.json" "data['plugins'][0]['package'] == '$plugin_dir'"
+assert_json "$tmp/dup/cli.json" "data['plugins'][0]['options'] == {'model': 'provider/model-id'}"
+
 # 5. Uninstall removes only our entry and drops an emptied plugins key.
 run "uninstall removes our entry" 0 "$install" --uninstall --config "$tmp/other/cli.json"
 assert_json "$tmp/other/cli.json" "'plugins' not in data"

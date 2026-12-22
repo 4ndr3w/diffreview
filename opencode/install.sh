@@ -209,7 +209,10 @@ def main():
             print(f"diffreview plugin already installed in {config_path}")
             return
         data = with_schema(data)
-        data["plugins"] = [*kept, str(plugin_dir)]
+        # Deduplicating must not drop options a user set by hand, so keep the
+        # first object-form entry verbatim instead of always writing a string.
+        entry = next((item for item in matching if isinstance(item, dict)), str(plugin_dir))
+        data["plugins"] = [*kept, entry]
         past = "Installed"
 
     rendered = json.dumps(data, indent=2, ensure_ascii=False) + "\n"

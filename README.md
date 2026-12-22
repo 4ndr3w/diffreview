@@ -183,3 +183,29 @@ and credentials.
 Pass `--uninstall` to remove it, or `--dry-run` to preview the change.
 The script points at this checkout, so keep it around; move it and re-run
 the script to update the path.
+
+### Choosing a model under opencode
+
+By default the plugin borrows the model currently selected in opencode's
+prompt, using opencode's credentials, for review steps and the data-flow
+graph. Switching the model in opencode and then running `/diffreview` is
+enough; no restart or configuration is needed.
+
+To pin a different model, change the plugin's entry in `cli.json` from a
+plain path to object form with a `model` option:
+
+```json
+"plugins": [
+  { "package": "/path/to/diffreview/opencode", "options": { "model": "provider/model-id" } }
+]
+```
+
+The value is `provider/model`; the model id may itself contain slashes
+(the split is on the first one). It takes precedence over the selected
+model, but not over a model chosen for one run: passing `--model`,
+`--api-base`, `--api-key`, `--no-ai` or `--offline` to `/diffreview`
+skips opencode entirely and uses diffreview's own model settings
+instead. Set `"model": false` to always skip opencode. The option has no
+variant syntax — a variant is only honoured via the selected model.
+Re-running the install script leaves an object-form entry, and its
+options, untouched.
