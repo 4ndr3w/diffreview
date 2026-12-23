@@ -32,6 +32,7 @@ use rig::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::cache::{self, Cache};
 use crate::split::{self, FilePatch, RawStep, Step, Verification, all_ids};
 
 pub const AVAILABLE: bool = cfg!(feature = "rig");
@@ -666,11 +667,14 @@ fn legend(patches: &[FilePatch]) -> String {
 
 /// A finished analysis: the steps, their summaries, and how faithfully they
 /// cover the diff.
+#[derive(Debug, Deserialize, Serialize)]
 pub struct Analysis {
     /// What the whole change is for.
     pub summary: String,
     pub steps: Vec<Step>,
     pub verification: Verification,
+    /// Whether every step got its summary.
+    pub summarized: bool,
 }
 
 impl Analysis {
@@ -710,6 +714,7 @@ impl Analysis {
             .collect();
 
         let details = summarize_all(&client, &briefs).await;
+        let summarized = details.iter().all(Option::is_some);
 
         let steps = plans
             .iter()
@@ -751,6 +756,7 @@ impl Analysis {
             summary,
             steps,
             verification,
+            summarized,
         })
     }
 }
@@ -811,8 +817,94 @@ fn counts(patches: &[FilePatch], plan: &split::StepPlan) -> (u64, u64) {
     (added, removed)
 }
 
+/// Bump when an answer saved by an older build should not be reused: the
+/// cached format, how a prompt is assembled, or how a reply is repaired has
+/// changed.
+const CACHE_VERSION: &str = "1";
+
+/// Everything that shapes a split. `config` must name its model.
+fn split_key(config: &Config, patch: &str) -> String {
+    cache::key(&[
+        CACHE_VERSION,
+        PLANNER_RULES,
+        SUMMARY_RULES,
+        config.model.as_deref().unwrap_or_default(),
+        &config.base_url,
+        &config.max_input.to_string(),
+        &config.plan_tokens.to_string(),
+        &config.summary_tokens.to_string(),
+        patch,
+    ])
+}
+
+/// Everything that shapes a data-flow graph. `config` must name its model.
+fn flow_key(config: &Config, patch: &str) -> String {
+    cache::key(&[
+        CACHE_VERSION,
+        FLOW_RULES,
+        config.model.as_deref().unwrap_or_default(),
+        &config.base_url,
+        &config.max_input.to_string(),
+        &config.graph_tokens.to_string(),
+        patch,
+    ])
+}
+
+/// [`Client::flow`], unless `cache` already has this graph. `fresh` skips the
+/// lookup but still saves the result. Also says whether it came from the cache.
+pub async fn flow_cached(
+    client: &Client,
+    patches: &[FilePatch],
+    patch: &str,
+    cache: Option<Cache>,
+    fresh: bool,
+) -> Result<(Flow, bool), AiError> {
+    let Some(cache) = cache else {
+        return Ok((client.flow(patches, patch).await?, false));
+    };
+    let key = flow_key(&client.config, patch);
+    // Cleaned like a reply, so an entry that cannot be drawn is a miss.
+    if !fresh
+        && let Some(flow) = cache.load(&key)
+        && let Ok(flow) = clean_flow(flow, patches)
+    {
+        return Ok((flow, true));
+    }
+    let flow = client.flow(patches, patch).await?;
+    cache.store(&key, &flow);
+    Ok((flow, false))
+}
+
+/// [`analyze`], unless `cache` already has this split. `fresh` skips the
+/// lookup but still saves the result. Also says whether it came from the cache.
+pub async fn analyze_cached(
+    client: Arc<Client>,
+    patches: Arc<Vec<FilePatch>>,
+    patch: String,
+    cache: Option<Cache>,
+    fresh: bool,
+) -> Result<(Analysis, bool), AiError> {
+    let Some(cache) = cache else {
+        return Ok((analyze(client, patches, patch).await?, false));
+    };
+    let key = split_key(&client.config, &patch);
+    // The panes index by the plan, so one that does not fit is a miss.
+    if !fresh
+        && let Some(analysis) = cache.load::<Analysis>(&key)
+        && split::covers(&patches, analysis.steps.iter().map(|step| &step.plan))
+    {
+        return Ok((analysis, true));
+    }
+    let analysis = analyze(client, patches, patch).await?;
+    // One with a failed summary is left out, so the next review tries again.
+    if analysis.summarized {
+        cache.store(&key, &analysis);
+    }
+    Ok((analysis, false))
+}
+
 /// Run the whole analysis: plan the split, then summarise every step.
-pub async fn analyze(
+async fn analyze(
     client: Arc<Client>,
     patches: Arc<Vec<FilePatch>>,
     patch: String,
@@ -853,6 +945,172 @@ index 3333333..4444444 100644
         let config = Config::default();
         assert_eq!(config.base_url, "http://127.0.0.1:8080/v1");
         assert_eq!(config.model, None, "the server picks");
+    }
+
+    #[test]
+    fn the_cache_key_covers_what_shapes_a_split() {
+        let base = Config {
+            model: Some("m".into()),
+            ..Config::default()
+        };
+        let key = split_key(&base, PATCH);
+        assert_ne!(key, split_key(&base, "another diff"));
+        let changes: [fn(&mut Config); 5] = [
+            |config| config.model = Some("n".into()),
+            |config| config.base_url.push('x'),
+            |config| config.max_input += 1,
+            |config| config.plan_tokens += 1,
+            |config| config.summary_tokens += 1,
+        ];
+        for change in changes {
+            let mut config = base.clone();
+            change(&mut config);
+            assert_ne!(key, split_key(&config, PATCH));
+        }
+        // How the requests are made does not change what is asked.
+        let same = Config {
+            api_key: "secret".into(),
+            concurrency: 4,
+            graph_tokens: 1,
+            ..base
+        };
+        assert_eq!(key, split_key(&same, PATCH));
+    }
+
+    #[test]
+    fn the_graph_key_covers_what_shapes_a_graph() {
+        let base = Config::default();
+        let key = flow_key(&base, PATCH);
+        assert_ne!(key, split_key(&base, PATCH));
+        assert_ne!(key, flow_key(&base, "another diff"));
+        let changes: [fn(&mut Config); 4] = [
+            |config| config.model = Some("n".into()),
+            |config| config.base_url.push('x'),
+            |config| config.max_input += 1,
+            |config| config.graph_tokens += 1,
+        ];
+        for change in changes {
+            let mut config = base.clone();
+            change(&mut config);
+            assert_ne!(key, flow_key(&config, PATCH));
+        }
+        let same = Config {
+            api_key: "secret".into(),
+            plan_tokens: 1,
+            ..base
+        };
+        assert_eq!(key, flow_key(&same, PATCH));
+    }
+
+    /// A client whose server refuses connections: only the cache can answer.
+    #[cfg(feature = "rig")]
+    fn unreachable() -> Client {
+        Client::new(Config {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            model: Some("m".into()),
+            ..Config::default()
+        })
+        .unwrap()
+    }
+
+    #[cfg(feature = "rig")]
+    #[tokio::test]
+    async fn a_cached_graph_needs_no_model_unless_unusable_or_fresh() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = Cache::at(root.path().to_path_buf());
+        let client = unreachable();
+        let key = flow_key(&client.config, PATCH);
+        let node = |id: &str| FlowNode {
+            id: id.into(),
+            label: id.into(),
+            kind: None,
+        };
+        let mut flow = Flow {
+            summary: "Flows".into(),
+            nodes: vec![node("a"), node("b")],
+            edges: vec![FlowEdge {
+                from: "a".into(),
+                to: "b".into(),
+                label: "x".into(),
+                note: None,
+                hunks: vec!["1.1".into()],
+            }],
+        };
+        cache.store(&key, &flow);
+        let ask = |fresh| recall_flow(&client, &cache, fresh);
+        let (loaded, cached) = ask(false).await.unwrap();
+        assert!(cached);
+        assert_eq!(
+            serde_json::to_value(&loaded).unwrap(),
+            serde_json::to_value(&flow).unwrap()
+        );
+        assert!(ask(true).await.is_err());
+
+        flow.nodes.pop();
+        cache.store(&key, &flow);
+        assert!(ask(false).await.is_err());
+    }
+
+    #[cfg(feature = "rig")]
+    async fn recall_flow(
+        client: &Client,
+        cache: &Cache,
+        fresh: bool,
+    ) -> Result<(Flow, bool), AiError> {
+        flow_cached(client, &patches(), PATCH, Some(cache.clone()), fresh).await
+    }
+
+    #[cfg(feature = "rig")]
+    #[tokio::test]
+    async fn a_cached_split_needs_no_model_unless_unusable_or_fresh() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = Cache::at(root.path().to_path_buf());
+        let client = Arc::new(unreachable());
+        let key = split_key(&client.config, PATCH);
+        let split_of = |hunks: Vec<(usize, usize)>| Analysis {
+            summary: "Whole".into(),
+            steps: vec![Step {
+                plan: split::StepPlan {
+                    title: "Step".into(),
+                    hunks,
+                },
+                summary: "Does it".into(),
+                rationale: "Because".into(),
+                risks: vec!["Risky".into()],
+                added: 2,
+                removed: 2,
+            }],
+            verification: Verification::default(),
+            summarized: true,
+        };
+        let ask = |fresh| {
+            analyze_cached(
+                Arc::clone(&client),
+                Arc::new(patches()),
+                PATCH.to_string(),
+                Some(cache.clone()),
+                fresh,
+            )
+        };
+        let saved = split_of(vec![(0, 0), (1, 0)]);
+        cache.store(&key, &saved);
+        let (loaded, cached) = ask(false).await.unwrap();
+        assert!(cached);
+        assert_eq!(
+            serde_json::to_value(&loaded).unwrap(),
+            serde_json::to_value(&saved).unwrap()
+        );
+        assert!(ask(true).await.is_err());
+
+        // Missing, out of range and repeated hunks.
+        for hunks in [
+            vec![(0, 0)],
+            vec![(0, 0), (3, 0)],
+            vec![(0, 0), (0, 0), (1, 0)],
+        ] {
+            cache.store(&key, &split_of(hunks));
+            assert!(ask(false).await.is_err());
+        }
     }
 
     #[test]

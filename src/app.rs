@@ -22,6 +22,7 @@ use tokio::task::JoinHandle;
 
 use crate::ai::{self, Config};
 use crate::annotation::{self, Anchor, Comment};
+use crate::cache::Cache;
 use crate::diff::FileDiff;
 use crate::forgejo;
 use crate::git::{self, FileEntry, Review};
@@ -76,6 +77,8 @@ type SyntaxResult = (SyntaxKey, Result<Syntax, &'static str>);
 struct Job {
     analysis: ai::Analysis,
     patches: Arc<Vec<FilePatch>>,
+    /// The split was made earlier and loaded from the cache.
+    cached: bool,
 }
 
 /// The graph overlay's geometry, as the renderer last laid it out.
@@ -199,7 +202,7 @@ pub struct App {
     graph: Option<Graph>,
     graph_state: AnalysisState,
     graph_job: Option<JoinHandle<()>>,
-    graph_rx: Option<Receiver<Result<Graph, String>>>,
+    graph_rx: Option<Receiver<Result<(Graph, bool), String>>>,
     /// The graph overlay is showing.
     graph_open: bool,
     /// The selected edge, highlighted in the drawing and the list.
@@ -1648,8 +1651,9 @@ impl App {
 
     // -------------------------------------------------------------- analysis
 
-    /// Ask the model to split the diff.
-    pub fn start_analysis(&mut self) {
+    /// Ask the model to split the diff. An earlier split of the same diff is
+    /// reused unless `fresh`.
+    pub fn start_analysis(&mut self, fresh: bool) {
         if !self.ai_enabled {
             self.message = Some("the model is off (--no-ai)".to_string());
             return;
@@ -1669,7 +1673,7 @@ impl App {
         self.analysis_state = AnalysisState::Running;
         self.analysis_rx = Some(receiver);
         self.job = Some(runtime.spawn(async move {
-            let _ = sender.send(run_analysis(&review, &config).await);
+            let _ = sender.send(run_analysis(&review, &config, fresh).await);
         }));
     }
 
@@ -1709,7 +1713,10 @@ impl App {
                 self.receiver = None;
                 self.analysis_state = AnalysisState::Idle;
                 self.rebuild_displayed();
-                // No transient message on success: the verification badge in
+                if job.cached {
+                    self.message = Some("loaded cached split · A to redo".to_string());
+                }
+                // No transient message for a new split: the verification badge in
                 // the footer says the same thing and stays, as does the drift
                 // note when the split and the file list disagree.
             }
@@ -1761,15 +1768,16 @@ impl App {
             return;
         }
         if self.graph.is_none() && !self.is_graphing() {
-            self.start_graph();
+            self.start_graph(false);
         }
         if self.graph_state != AnalysisState::Idle || self.graph.is_some() {
             self.graph_open = true;
         }
     }
 
-    /// Ask the model to draw the diff's data flow.
-    fn start_graph(&mut self) {
+    /// Ask the model to draw the diff's data flow. An earlier graph of the same
+    /// diff is reused unless `fresh`.
+    fn start_graph(&mut self, fresh: bool) {
         if self.is_graphing() {
             return;
         }
@@ -1784,7 +1792,7 @@ impl App {
         self.graph_state = AnalysisState::Running;
         self.graph_rx = Some(receiver);
         self.graph_job = Some(self.runtime.spawn(async move {
-            let _ = sender.send(run_graph(&review, &config).await);
+            let _ = sender.send(run_graph(&review, &config, fresh).await);
         }));
     }
 
@@ -1810,13 +1818,15 @@ impl App {
         };
         self.graph_job = None;
         match result {
-            Ok(graph) => {
+            Ok((graph, cached)) => {
                 self.graph = Some(graph);
                 self.graph_state = AnalysisState::Idle;
                 self.graph_edge = 0;
                 self.graph_scroll = (0, 0);
                 if !self.graph_open {
                     self.message = Some("data-flow graph ready: press F".to_string());
+                } else if cached {
+                    self.message = Some("loaded cached graph · r to redraw".to_string());
                 }
             }
             Err(message) => {
@@ -1863,7 +1873,7 @@ impl App {
             KeyCode::Char('g') | KeyCode::Home => self.graph_scroll = (0, 0),
             KeyCode::Char('G') | KeyCode::End => self.scroll_graph(isize::MAX / 2, 0),
             KeyCode::Char('y') if self.graph.is_some() => self.graph_copy_pending = true,
-            KeyCode::Char('r') if !self.is_graphing() => self.start_graph(),
+            KeyCode::Char('r') if !self.is_graphing() => self.start_graph(true),
             KeyCode::Enter => self.jump_to_edge(),
             _ => {}
         }
@@ -2397,7 +2407,8 @@ impl App {
             }
 
             // Splitting.
-            (_, KeyCode::Char('a')) => self.start_analysis(),
+            (_, KeyCode::Char('a')) => self.start_analysis(false),
+            (_, KeyCode::Char('A')) => self.start_analysis(true),
             (_, KeyCode::Char('F')) => self.open_graph(),
             (_, KeyCode::Char('S')) => self.open_steps(),
             (_, KeyCode::Char('x')) => self.toggle_step_filter(),
@@ -2519,7 +2530,8 @@ impl App {
             },
             KeyCode::Home => self.select_step(0),
             KeyCode::End => self.move_step(isize::MAX),
-            KeyCode::Char('a') => self.start_analysis(),
+            KeyCode::Char('a') => self.start_analysis(false),
+            KeyCode::Char('A') => self.start_analysis(true),
             _ => {}
         }
     }
@@ -2649,7 +2661,7 @@ fn cycle_pane(pane: Pane, direction: isize, hidden: &[Pane]) -> Pane {
 }
 
 /// Fetch the diff, split it, and summarise every step. Runs on the runtime.
-async fn run_analysis(review: &Review, config: &Config) -> Result<Job, String> {
+async fn run_analysis(review: &Review, config: &Config, fresh: bool) -> Result<Job, String> {
     let review = review.clone();
     let patch = tokio::task::spawn_blocking(move || git::full_patch(&review))
         .await
@@ -2665,14 +2677,20 @@ async fn run_analysis(review: &Review, config: &Config) -> Result<Job, String> {
             .await
             .map_err(|error| error.to_string())?,
     );
-    let analysis = ai::analyze(Arc::clone(&client), Arc::clone(&patches), patch)
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok(Job { analysis, patches })
+    let (analysis, cached) =
+        ai::analyze_cached(client, Arc::clone(&patches), patch, Cache::splits(), fresh)
+            .await
+            .map_err(|error| error.to_string())?;
+    Ok(Job {
+        analysis,
+        patches,
+        cached,
+    })
 }
 
-/// Fetch the diff and have the model draw its data flow. Runs on the runtime.
-async fn run_graph(review: &Review, config: &Config) -> Result<Graph, String> {
+/// Fetch the diff and have the model draw its data flow, or reuse a cached
+/// graph; the flag says which. Runs on the runtime.
+async fn run_graph(review: &Review, config: &Config, fresh: bool) -> Result<(Graph, bool), String> {
     let review = review.clone();
     let patch = tokio::task::spawn_blocking(move || git::full_patch(&review))
         .await
@@ -2685,11 +2703,10 @@ async fn run_graph(review: &Review, config: &Config) -> Result<Graph, String> {
     let client = ai::Client::connect(config.clone())
         .await
         .map_err(|error| error.to_string())?;
-    let flow = client
-        .flow(&patches, &patch)
+    let (flow, cached) = ai::flow_cached(&client, &patches, &patch, Cache::graphs(), fresh)
         .await
         .map_err(|error| error.to_string())?;
-    Ok(Graph::new(flow, &patches))
+    Ok((Graph::new(flow, &patches), cached))
 }
 
 #[cfg(test)]

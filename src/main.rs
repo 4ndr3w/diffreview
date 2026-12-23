@@ -14,6 +14,7 @@
 mod ai;
 mod annotation;
 mod app;
+mod cache;
 mod cli;
 mod config;
 mod diff;
@@ -159,7 +160,7 @@ fn main() -> ExitCode {
         app.disable_ai();
     }
     if auto_split {
-        app.start_analysis();
+        app.start_analysis(false);
     }
     if let Some(client) = pr_client {
         app.attach_pull_request(Arc::new(client));
@@ -215,7 +216,8 @@ fn dump_plan(review: &git::Review, config: &ai::Config, runtime: &Arc<Runtime>) 
                 .await
                 .map_err(|e| e.to_string())?,
         );
-        let analysis = ai::analyze(Arc::clone(&client), Arc::clone(&patches), patch)
+        let cache = cache::Cache::splits();
+        let (analysis, _) = ai::analyze_cached(client, Arc::clone(&patches), patch, cache, false)
             .await
             .map_err(|error| error.to_string())?;
         Ok::<_, String>((analysis, patches))

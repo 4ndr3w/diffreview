@@ -64,6 +64,7 @@ Run `diffreview --help` for the full list.
 | `v` | switch between Unified and Syntax view |
 | `Enter` | comment on the line under the cursor |
 | `a` | split the diff into review steps |
+| `A` | split again, ignoring the cached split |
 | `S` | pick a step from a popup list |
 | `]s` / `[s` | next / previous step |
 | `F` | show the data-flow graph |
@@ -96,6 +97,12 @@ A model can help with large diffs in two ways:
   press `Enter` to jump to its code, or `y` to copy the graph as Mermaid.
 
 ![The data-flow graph of a commit, drawn as boxes and arrows with the selected edge highlighted](docs/screenshots/flow.png)
+
+The 20 most recently used splits and 20 graphs are cached, so asking again for
+the same diff with the same model and settings reuses the earlier answer. Press
+`A` for a new split, or `r` in the graph to redraw it. The cache is in
+`~/.cache/diffreview`, or under `$XDG_CACHE_HOME` if that is set, and holds what
+the model wrote but not the diff. Delete the directory to clear it.
 
 The model gets the diff text, but never your comments. Pass `--no-ai` to turn
 off all model calls.

@@ -7,6 +7,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use serde::{Deserialize, Serialize};
+
 /// One hunk of a file's patch, addressed by byte offset so it can be sliced
 /// back out verbatim.
 #[derive(Debug, Clone)]
@@ -332,7 +334,7 @@ pub struct RawStep {
 }
 
 /// A validated step: the hunks it owns, as `(file index, hunk index)`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct StepPlan {
     pub title: String,
     pub hunks: Vec<(usize, usize)>,
@@ -365,7 +367,7 @@ impl StepPlan {
 
 /// A step as the reviewer sees it: the hunks it owns plus the notes written
 /// for it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Step {
     /// What the step is and which hunks it owns.
     pub plan: StepPlan,
@@ -398,8 +400,20 @@ impl Step {
     }
 }
 
+/// Whether `plans` place every hunk of `patches` exactly once, as [`repair`]
+/// leaves them. Checks plans that did not just come from it.
+pub fn covers<'a>(patches: &[FilePatch], plans: impl Iterator<Item = &'a StepPlan>) -> bool {
+    let mut placed: Vec<(usize, usize)> = plans.flat_map(|plan| plan.hunks.clone()).collect();
+    placed.sort_unstable();
+    let every = patches
+        .iter()
+        .enumerate()
+        .flat_map(|(file, patch)| (0..patch.hunks.len()).map(move |hunk| (file, hunk)));
+    placed.into_iter().eq(every)
+}
+
 /// How a plan measured up against the patch set.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Verification {
     /// Steps after repair.
     pub steps: usize,

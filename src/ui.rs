@@ -1021,6 +1021,7 @@ fn draw_help(frame: &mut Frame, area: Rect) {
         Line::from(""),
         section("Steps"),
         key("a", "split the diff with the model"),
+        key("A", "split again, ignoring the cached split"),
         key(
             "Enter",
             "comment on a line, or edit its comment; save empty to delete",
