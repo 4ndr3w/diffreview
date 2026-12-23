@@ -8,7 +8,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use crate::cli::{Options, Target};
 
@@ -41,7 +41,12 @@ impl From<std::io::Error> for GitError {
 
 /// Run git with the given arguments and capture stdout.
 fn git(args: &[OsString]) -> Result<Vec<u8>, GitError> {
-    let output = Command::new("git").args(args).output()?;
+    run(Command::new("git").args(args))
+}
+
+/// Run a prepared git command and capture stdout.
+fn run(command: &mut Command) -> Result<Vec<u8>, GitError> {
+    let output = command.output()?;
     if output.status.success() {
         return Ok(output.stdout);
     }
@@ -49,8 +54,8 @@ fn git(args: &[OsString]) -> Result<Vec<u8>, GitError> {
     if !stderr.is_empty() {
         return Err(GitError::Git(stderr));
     }
-    let command: Vec<String> = args
-        .iter()
+    let command: Vec<String> = command
+        .get_args()
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
     Err(GitError::Git(format!("git {} failed", command.join(" "))))
@@ -92,6 +97,79 @@ fn empty_tree() -> String {
         .clone()
 }
 
+/// A private copy of the index in which untracked files are marked
+/// intent-to-add, so `git diff` reports them as new files. The user's own
+/// index is never written. The copy is deleted when the last clone drops.
+#[derive(Debug, Clone)]
+struct ScratchIndex {
+    dir: Arc<tempfile::TempDir>,
+}
+
+impl ScratchIndex {
+    fn path(&self) -> PathBuf {
+        self.dir.path().join("index")
+    }
+
+    /// Build the copy for the repository containing `cwd`, or return `None`
+    /// when there are no untracked files and the real index will do.
+    fn with_untracked(cwd: &Path) -> Result<Option<ScratchIndex>, GitError> {
+        let git_in = |args: &[&str]| run(Command::new("git").current_dir(cwd).args(args));
+
+        // `:/` covers the whole repository, as `git diff` does, even when run
+        // from a subdirectory.
+        let listing = git_in(&[
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "--full-name",
+            "-z",
+            "--",
+            ":/",
+        ])?;
+        // A trailing slash marks a nested repository, which has no diff.
+        let untracked: Vec<&[u8]> = listing
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty() && !path.ends_with(b"/"))
+            .collect();
+        if untracked.is_empty() {
+            return Ok(None);
+        }
+
+        let text = |bytes: Vec<u8>| {
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            text.trim_end_matches(['\r', '\n']).to_string()
+        };
+        let root = text(git_in(&["rev-parse", "--show-toplevel"])?);
+        let source = cwd.join(text(git_in(&["rev-parse", "--git-path", "index"])?));
+
+        let scratch = ScratchIndex {
+            dir: Arc::new(tempfile::tempdir()?),
+        };
+        // A repository with nothing added yet has no index file.
+        if source.exists() {
+            let bytes = std::fs::read(&source)?;
+            std::fs::write(scratch.path(), bytes)?;
+            // Git compares file times with the index's own to spot edits made
+            // right after it was written; a newer copy would hide them.
+            let modified = std::fs::metadata(&source)?.modified()?;
+            std::fs::File::options()
+                .write(true)
+                .open(scratch.path())?
+                .set_modified(modified)?;
+        }
+        let paths = scratch.dir.path().join("untracked");
+        std::fs::write(&paths, untracked.join(&0))?;
+        run(Command::new("git")
+            .current_dir(root)
+            .env("GIT_INDEX_FILE", scratch.path())
+            .args(["--literal-pathspecs", "add", "--intent-to-add", "--sparse"])
+            .arg("--pathspec-file-nul")
+            .arg("--pathspec-from-file")
+            .arg(&paths))?;
+        Ok(Some(scratch))
+    }
+}
+
 /// What a [`Review`] is diffing, in a form that maps onto git arguments.
 #[derive(Debug, Clone)]
 enum Scope {
@@ -99,8 +177,8 @@ enum Scope {
     Revs(Vec<String>),
     /// `git diff --cached`.
     Staged,
-    /// `git diff`.
-    Worktree,
+    /// `git diff`, through a scratch index when there are untracked files.
+    Worktree(Option<ScratchIndex>),
     /// A forgejo pull request: each file's entry with its patch segment, as
     /// fetched over the instance's API. No git command runs for this scope.
     PullRequest(Vec<(FileEntry, String)>),
@@ -225,10 +303,20 @@ impl Review {
         match &self.scope {
             Scope::Revs(revs) => revs.iter().map(OsString::from).collect(),
             Scope::Staged => vec![OsString::from("--cached")],
-            Scope::Worktree => Vec::new(),
+            Scope::Worktree(_) => Vec::new(),
             // Never reached: a pull request scope issues no git commands.
             Scope::PullRequest(_) => Vec::new(),
         }
+    }
+
+    /// Run a `git diff` for this review, against its scratch index if any.
+    fn git(&self, args: &[OsString]) -> Result<Vec<u8>, GitError> {
+        let mut command = Command::new("git");
+        command.args(args);
+        if let Scope::Worktree(Some(index)) = &self.scope {
+            command.env("GIT_INDEX_FILE", index.path());
+        }
+        run(&mut command)
     }
 
     /// A review of a forgejo pull request. The diff was fetched over the
@@ -304,9 +392,9 @@ pub fn review(options: &Options) -> Result<Review, GitError> {
             Some("changes in the index".to_string()),
         ),
         Target::Worktree => (
-            Scope::Worktree,
+            Scope::Worktree(ScratchIndex::with_untracked(Path::new("."))?),
             "worktree".to_string(),
-            Some("unstaged changes".to_string()),
+            Some("unstaged changes and new files".to_string()),
         ),
     };
     Ok(Review {
@@ -325,7 +413,7 @@ pub fn synthetic_review(title: &str) -> Review {
     Review {
         title: title.to_string(),
         detail: None,
-        scope: Scope::Worktree,
+        scope: Scope::Worktree(None),
         context: 3,
         ignore_all_space: false,
         no_renames: false,
@@ -388,13 +476,13 @@ pub fn files(review: &Review) -> Result<Vec<FileEntry>, GitError> {
     raw_args.extend(review.scope_args());
     raw_args.push(OsString::from("--raw"));
     raw_args.push(OsString::from("-z"));
-    let raw = git(&raw_args)?;
+    let raw = review.git(&raw_args)?;
 
     let mut num_args = review.options();
     num_args.extend(review.scope_args());
     num_args.push(OsString::from("--numstat"));
     num_args.push(OsString::from("-z"));
-    let numstat = git(&num_args)?;
+    let numstat = review.git(&num_args)?;
 
     Ok(join_raw_numstat(
         &parse_raw_z(&raw),
@@ -426,7 +514,7 @@ pub fn file_diff(review: &Review, entry: &FileEntry) -> Result<String, GitError>
         args.push(literal_pathspec(old));
     }
     args.push(literal_pathspec(&entry.path));
-    let output = git(&args)?;
+    let output = review.git(&args)?;
     Ok(String::from_utf8_lossy(&output).into_owned())
 }
 
@@ -503,7 +591,7 @@ pub fn full_patch(review: &Review) -> Result<String, GitError> {
     args.push(OsString::from(format!("--unified={}", review.context)));
     args.push(OsString::from("--full-index"));
     args.extend(review.scope_args());
-    let output = git(&args)?;
+    let output = review.git(&args)?;
     Ok(String::from_utf8_lossy(&output).into_owned())
 }
 
@@ -800,6 +888,41 @@ mod tests {
             ..entry.clone()
         };
         assert!(file_diff(&review, &missing).is_err());
+    }
+
+    #[test]
+    fn untracked_files_are_diffed_without_touching_the_index() {
+        let repo = tempfile::tempdir().unwrap();
+        let sub = repo.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let git_in =
+            |args: &[&str]| run(Command::new("git").current_dir(repo.path()).args(args)).unwrap();
+        git_in(&["init", "-q"]);
+        assert!(ScratchIndex::with_untracked(&sub).unwrap().is_none());
+
+        std::fs::write(repo.path().join(".gitignore"), "ignored\n").unwrap();
+        git_in(&["add", ".gitignore"]);
+        std::fs::write(repo.path().join("ignored"), "x\n").unwrap();
+        std::fs::write(repo.path().join("new [1].txt"), "one\n").unwrap();
+        std::fs::write(sub.join("b.txt"), "two\n").unwrap();
+        let before = std::fs::read(repo.path().join(".git/index")).unwrap();
+
+        // From a subdirectory, to check the whole repository is covered.
+        let index = ScratchIndex::with_untracked(&sub).unwrap().unwrap();
+        let out = run(Command::new("git")
+            .current_dir(&sub)
+            .env("GIT_INDEX_FILE", index.path())
+            .args(["diff", "--raw", "-z"]))
+        .unwrap();
+        assert_eq!(
+            parse_raw_z(&out),
+            vec![
+                ('A', None, PathBuf::from("new [1].txt")),
+                ('A', None, PathBuf::from("sub/b.txt")),
+            ]
+        );
+        let after = std::fs::read(repo.path().join(".git/index")).unwrap();
+        assert_eq!(before, after);
     }
 
     #[test]

@@ -116,7 +116,8 @@ USAGE:
 ARGS:
     <REVISION>    The revision to review. Shows the changes that revision
                   introduced, i.e. `git diff <REVISION>^ <REVISION>`.
-                  With no revision, reviews unstaged changes in the working tree.
+                  With no revision, reviews unstaged changes in the working tree,
+                  including new files that are not ignored.
     <FROM> <TO>   Two revisions; shows everything between them.
                   A range such as `main..feature` or `main...feature` may also
                   be given as a single argument.
@@ -129,7 +130,7 @@ ARGS:
 
 OPTIONS:
     -s, --staged            Review the changes staged in the index
-    --worktree              Review unstaged changes (the default)
+    --worktree              Review unstaged changes and new files (the default)
     -U, --context <N>       Lines of context around each change [default: 3]
     -w, --ignore-all-space  Ignore changes in amount of whitespace
         --no-renames        Do not detect renames

@@ -18,7 +18,7 @@ You need `git` on your `PATH`. For the optional Syntax view (`v`), also install
 ## Quick start
 
 ```sh
-diffreview               # unstaged changes in the working tree
+diffreview               # unstaged changes and new files in the working tree
 diffreview --staged      # what is about to be committed
 diffreview HEAD          # the commit at HEAD
 diffreview main..feat    # everything in a range
